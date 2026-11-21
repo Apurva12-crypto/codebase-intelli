@@ -1,22 +1,17 @@
 """
-server.py
-Minimal hosted version of codebase-intelli.
+server.py: hosted codebase-intelli. API + the web UI (static/).
 
-Flow:
-  1. POST /index    {"github_url": "..."}   -> clones + indexes the repo,
-                                               returns a session_id
-  2. POST /ask      {"session_id": "...", "question": "..."} -> runs the
-                                               agent loop against that
-                                               session's index, returns
-                                               the cited answer
+  GET  /                          the web app
+  GET  /api/config                model, preload info, key present?
+  POST /api/index/stream   (SSE)  {"github_url"} clone -> chunk -> index -> ready
+  GET  /api/sessions              indexed repos
+  GET  /api/sessions/{id}/overview  stats for the sidebar
+  POST /api/ask/stream     (SSE)  {"session_id","question"} streams the agent run
+  GET  /api/sessions/{id}/source?file=&start=&end=   code viewer (path-safe)
+  GET  /api/sessions/{id}/graph?name=&depth=         call-graph neighbourhood
+  POST /index, POST /ask          original non-streaming endpoints (kept)
 
-Everything runs server-side. The user only ever sends a GitHub URL and a
-question -- your source code and their code both stay on your machine.
-
-Run with:
-    uvicorn server:app --host 0.0.0.0 --port 8000
-
-Requires ANTHROPIC_API_KEY in .env (same as main.py).
+Run:  uvicorn server:app --port 8000      Needs ANTHROPIC_API_KEY in .env
 """
 
 import os
@@ -25,83 +20,165 @@ import json
 import shutil
 import subprocess
 import tempfile
-import uuid
+import threading
 import time
-from typing import Optional
+import uuid
+from collections import Counter
+
+from dotenv import load_dotenv
+load_dotenv()
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from dotenv import load_dotenv
-import anthropic
 
+import agent
 import indexer
 import query
 
-load_dotenv()
+from contextlib import asynccontextmanager
 
-app = FastAPI(title="codebase-intelli API")
 
-# Allow a simple frontend (or curl / anyone) to call this from a browser.
-# Tighten this to specific origins before you actually ship this publicly.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@asynccontextmanager
+async def lifespan(_app):
+    preload()
+    yield
 
-# ---------- basic abuse / cost controls ----------
-# This app calls the Anthropic API on your key and clones arbitrary repos.
-# Without limits, one person could rack up a large bill or fill your disk.
-MAX_SESSIONS = 30                 # oldest sessions get evicted past this
-MAX_QUESTIONS_PER_SESSION = 15    # per-session question cap
+
+app = FastAPI(title="codebase-intelli", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+                   allow_methods=["*"], allow_headers=["*"])
+
+# ---- cost / abuse controls (this calls the Anthropic API on your key and clones repos) ----
+MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "30"))
+MAX_QUESTIONS_PER_SESSION = int(os.environ.get("MAX_QUESTIONS_PER_SESSION", "40"))
 RATE_LIMIT_WINDOW_SECONDS = 60
-RATE_LIMIT_MAX_REQUESTS = 10      # per-IP requests per window, across /index and /ask
+RATE_LIMIT_MAX_REQUESTS = int(os.environ.get("RATE_LIMIT_MAX_REQUESTS", "20"))
+MAX_REPO_MB = int(os.environ.get("MAX_REPO_MB", "200"))
+PRELOAD_ID = "preload"
 
-_rate_limit_log = {}  # ip -> list of timestamps
+WORKDIR = os.path.join(tempfile.gettempdir(), "codebase_intelli_sessions")
+os.makedirs(WORKDIR, exist_ok=True)
+SESSIONS = {}
+PRELOAD_ERROR = {"message": None}
+_lock = threading.Lock()
+_rate_log = {}
+GITHUB_RE = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 
 
-def _check_rate_limit(ip: str):
-    now = time.time()
-    hits = _rate_limit_log.setdefault(ip, [])
+def _client_ip(request: Request):
+    fwd = request.headers.get("x-forwarded-for")
+    return fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "?")
+
+
+def _check_rate_limit(request: Request):
+    ip, now = _client_ip(request), time.time()
+    hits = _rate_log.setdefault(ip, [])
     hits[:] = [t for t in hits if now - t < RATE_LIMIT_WINDOW_SECONDS]
     if len(hits) >= RATE_LIMIT_MAX_REQUESTS:
         raise HTTPException(429, "Rate limit exceeded. Please wait a minute and try again.")
     hits.append(now)
 
 
-def _evict_oldest_session_if_needed():
-    if len(SESSIONS) < MAX_SESSIONS:
+def _normalize_url(text):
+    m = GITHUB_RE.match(text.strip())
+    if not m:
+        raise HTTPException(400, "Enter a public GitHub repo like https://github.com/owner/repo or owner/repo")
+    return f"https://github.com/{m.group(1)}/{m.group(2)}"
+
+
+def _evict_if_needed():
+    with _lock:
+        if len(SESSIONS) < MAX_SESSIONS:
+            return
+        victims = [k for k in SESSIONS if k != PRELOAD_ID]
+        if not victims:
+            return
+        oldest = min(victims, key=lambda k: SESSIONS[k]["created_at"])
+        s = SESSIONS.pop(oldest)
+    shutil.rmtree(os.path.dirname(s["repo_path"]), ignore_errors=True)
+
+
+def _dir_mb(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total / 1e6
+
+
+def _clone(url, dest):
+    r = subprocess.run(["git", "clone", "--depth", "1", "--quiet", url, dest],
+                       capture_output=True, text=True, timeout=180,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if r.returncode != 0:
+        raise RuntimeError(f"Could not clone: {r.stderr.strip()[:300] or 'repository not found or private'}")
+    if _dir_mb(dest) > MAX_REPO_MB:
+        raise RuntimeError(f"Repository is larger than {MAX_REPO_MB} MB.")
+
+
+def _index_events(url, session_id=None):
+    """Generator of progress events; registers the session when done."""
+    for s in list(SESSIONS.values()):      # reuse an existing index of the same repo
+        if s["repo_url"] == url:
+            yield {"type": "ready", "session": _public(s)}
+            return
+    _evict_if_needed()
+    sid = session_id or uuid.uuid4().hex[:12]
+    base = os.path.join(WORKDIR, sid)
+    repo_path = os.path.join(base, "repo")
+    index_file, cg_file = os.path.join(base, "index.pkl"), os.path.join(base, "call_graph.json")
+    shutil.rmtree(base, ignore_errors=True)   # stale dir from a previous run
+    os.makedirs(base, exist_ok=True)
+    try:
+        yield {"type": "stage", "stage": "clone", "message": f"Cloning {url.split('github.com/')[1]}"}
+        _clone(url, repo_path)
+        yield {"type": "stage", "stage": "index", "message": "Parsing with tree-sitter, building call graph and index"}
+        n = indexer.index_repo(repo_path, index_file=index_file, call_graph_file=cg_file)
+        if not n:
+            raise RuntimeError("No Python files found to index in this repo.")
+    except Exception as e:
+        shutil.rmtree(base, ignore_errors=True)
+        yield {"type": "error", "message": str(e)}
         return
-    oldest_id = min(SESSIONS, key=lambda k: SESSIONS[k]["created_at"])
-    session = SESSIONS.pop(oldest_id, None)
-    if session:
-        shutil.rmtree(os.path.dirname(session["repo_path"]), ignore_errors=True)
-
-client = anthropic.Anthropic()
-MODEL = "claude-sonnet-4-6"
-
-# Where cloned repos + per-session index files live
-WORKDIR = os.path.join(tempfile.gettempdir(), "codebase_intelli_sessions")
-os.makedirs(WORKDIR, exist_ok=True)
-
-# In-memory session store: session_id -> {repo_path, index_file, call_graph_file, num_chunks, created_at}
-SESSIONS = {}
-
-GITHUB_URL_RE = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/?$")
+    s = {"id": sid, "repo_path": repo_path, "index_file": index_file, "call_graph_file": cg_file,
+         "num_chunks": n, "created_at": time.time(), "repo_url": url, "question_count": 0, "history": []}
+    with _lock:
+        SESSIONS[sid] = s
+    yield {"type": "ready", "session": _public(s)}
 
 
-# ---------- request/response models ----------
+def _public(s):
+    return {"id": s["id"], "repo": s["repo_url"].split("github.com/")[1], "url": s["repo_url"],
+            "num_chunks": s["num_chunks"], "questions": s["question_count"]}
 
+
+def _sse(events):
+    for ev in events:
+        yield f"data: {json.dumps(ev)}\n\n"
+    yield "data: {\"type\":\"close\"}\n\n"
+
+
+def _sse_response(gen):
+    return StreamingResponse(_sse(gen), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _session(sid):
+    s = SESSIONS.get(sid)
+    if not s:
+        raise HTTPException(404, "Unknown session. Index a repository first.")
+    return s
+
+
+# ---------- models ----------
 class IndexRequest(BaseModel):
     github_url: str
-
-
-class IndexResponse(BaseModel):
-    session_id: str
-    num_chunks: int
-    repo: str
 
 
 class AskRequest(BaseModel):
@@ -109,226 +186,150 @@ class AskRequest(BaseModel):
     question: str
 
 
-class AskResponse(BaseModel):
-    answer: str
-    tool_calls: list
-
-
-# ---------- helpers ----------
-
-def clone_repo(github_url: str, dest: str):
-    """Shallow clone for speed. Raises on failure."""
-    result = subprocess.run(
-        ["git", "clone", "--depth", "1", github_url, dest],
-        capture_output=True, text=True, timeout=120,
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"git clone failed: {result.stderr.strip()[:500]}")
-
-
-TOOLS = [
-    {
-        "name": "semantic_search",
-        "description": "Search the codebase for functions/classes semantically related to a natural-language query. Use this first to find relevant starting points for any question.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "top_k": {"type": "integer"},
-            },
-            "required": ["query"],
-        },
-    },
-    {
-        "name": "find_callers",
-        "description": "Find all functions/methods that call a given function or class by name.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        },
-    },
-    {
-        "name": "find_callees",
-        "description": "Find all functions that a given function/class calls internally.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        },
-    },
-    {
-        "name": "get_chunk_by_name",
-        "description": "Get the full source code of a specific function/class by its exact name, with file path and line numbers.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        },
-    },
-    {
-        "name": "grep_repo",
-        "description": "Regex search across all files in the repo. Use when semantic search or the call graph don't have what you need.",
-        "input_schema": {
-            "type": "object",
-            "properties": {"pattern": {"type": "string"}},
-            "required": ["pattern"],
-        },
-    },
-]
-
-SYSTEM_PROMPT = """You are a codebase intelligence agent. You help engineers understand an
-unfamiliar codebase by answering their questions with grounded, accurate, cited information.
-
-Rules:
-- ALWAYS use tools to look up real information before answering. Never guess.
-- Use semantic_search first to find relevant code for the question.
-- Use find_callers / find_callees for usage / blast-radius questions.
-- Use get_chunk_by_name to read full implementations before explaining them.
-- Use grep_repo as a fallback.
-- Cite exact file paths and line numbers for every claim, like: (src/app.py:132-155)
-- Structure your final answer for someone NEW to this codebase.
-- If you can't find something after searching, say so honestly.
-"""
-
-
-def call_tool(name, tool_input, session):
-    try:
-        if name == "semantic_search":
-            return json.dumps(
-                query.semantic_search(
-                    tool_input["query"],
-                    top_k=tool_input.get("top_k", 5),
-                    index_file=session["index_file"],
-                ), indent=2)
-        elif name == "find_callers":
-            return json.dumps(
-                query.find_callers(tool_input["name"], call_graph_file=session["call_graph_file"]),
-                indent=2)
-        elif name == "find_callees":
-            return json.dumps(
-                query.find_callees(tool_input["name"], call_graph_file=session["call_graph_file"]),
-                indent=2)
-        elif name == "get_chunk_by_name":
-            return json.dumps(
-                query.get_chunk_by_name(tool_input["name"], index_file=session["index_file"]),
-                indent=2)
-        elif name == "grep_repo":
-            return json.dumps(
-                query.grep_repo(tool_input["pattern"], session["repo_path"]),
-                indent=2)
-        else:
-            return json.dumps({"error": f"unknown tool {name}"})
-    except Exception as e:
-        return json.dumps({"error": str(e)})
-
-
-def run_agent(question: str, session: dict, max_turns=15):
-    messages = [{"role": "user", "content": question}]
-    tool_call_log = []
-
-    for _ in range(max_turns):
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=4096,
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-        )
-
-        tool_uses = [b for b in response.content if b.type == "tool_use"]
-
-        if response.stop_reason != "tool_use":
-            text_blocks = [b.text for b in response.content if b.type == "text"]
-            return "\n".join(text_blocks), tool_call_log
-
-        messages.append({"role": "assistant", "content": response.content})
-
-        tool_results = []
-        for tu in tool_uses:
-            tool_call_log.append({"tool": tu.name, "input": tu.input})
-            result = call_tool(tu.name, tu.input, session)
-            tool_results.append({
-                "type": "tool_result",
-                "tool_use_id": tu.id,
-                "content": result[:8000],
-            })
-
-        messages.append({"role": "user", "content": tool_results})
-
-    return "Hit max turns without a final answer. Try a narrower question.", tool_call_log
-
-
 # ---------- routes ----------
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(HERE, "static")
 
-@app.get("/")
+
+@app.get("/api/config")
+def config():
+    return {"model": agent.MODEL, "has_key": bool(os.environ.get("ANTHROPIC_API_KEY")),
+            "preload": _public(SESSIONS[PRELOAD_ID]) if PRELOAD_ID in SESSIONS else None,
+            "preloading": bool(os.environ.get("PRELOAD_REPO_URL")) and PRELOAD_ID not in SESSIONS and not PRELOAD_ERROR["message"],
+            "preload_error": PRELOAD_ERROR["message"],
+            "max_questions": MAX_QUESTIONS_PER_SESSION}
+
+
+@app.get("/api/health")
 def health():
     return {"status": "ok", "active_sessions": len(SESSIONS)}
 
 
-@app.post("/index", response_model=IndexResponse)
-def index_endpoint(req: IndexRequest, request: Request):
-    _check_rate_limit(request.client.host)
+@app.post("/api/index/stream")
+def index_stream(req: IndexRequest, request: Request):
+    _check_rate_limit(request)
+    return _sse_response(_index_events(_normalize_url(req.github_url)))
 
-    url = req.github_url.strip().rstrip("/")
-    if not GITHUB_URL_RE.match(url):
-        raise HTTPException(400, "Please provide a valid public GitHub repo URL, e.g. https://github.com/owner/repo")
 
-    _evict_oldest_session_if_needed()
+@app.get("/api/sessions")
+def sessions():
+    return [_public(s) for s in sorted(SESSIONS.values(), key=lambda s: s["created_at"])]
 
-    session_id = uuid.uuid4().hex[:12]
-    repo_path = os.path.join(WORKDIR, session_id, "repo")
-    index_file = os.path.join(WORKDIR, session_id, "index.pkl")
-    call_graph_file = os.path.join(WORKDIR, session_id, "call_graph.json")
-    os.makedirs(os.path.dirname(repo_path), exist_ok=True)
 
+@app.get("/api/sessions/{sid}/overview")
+def overview(sid: str):
+    s = _session(sid)
+    chunks = query._load_index(s["index_file"])["chunks"]
+    src_chunks = [c for c in chunks if not query._is_test(c["file"])]
+    files = Counter(c["file"] for c in src_chunks)
+    file_of = {c["name"]: c["file"] for c in chunks}
+    kinds = Counter(c["type"] for c in chunks)
+    cg = query._load_call_graph(s["call_graph_file"])
+    counts = {n: len([x for x in cs if not query._is_test(file_of.get(x, ""))]) for n, cs in cg["called_by"].items()
+              if not query._is_test(file_of.get(n, "")) and not n.split(".")[-1].startswith("__")}
+    top = sorted(counts.items(), key=lambda kv: -kv[1])[:6]
+    return {**_public(s), "files": len(files), "kinds": dict(kinds),
+            "top_files": [{"file": f, "chunks": n} for f, n in files.most_common(6)],
+            "most_called": [{"name": n, "callers": c} for n, c in top]}
+
+
+@app.post("/api/ask/stream")
+def ask_stream(req: AskRequest, request: Request):
+    _check_rate_limit(request)
+    s = _session(req.session_id)
+    q = req.question.strip()
+    if not q:
+        raise HTTPException(400, "Ask a question.")
+    if len(q) > 1500:
+        raise HTTPException(400, "Question is too long (max 1500 characters).")
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        raise HTTPException(500, "Server has no ANTHROPIC_API_KEY configured.")
+    s["question_count"] += 1
+    if s["question_count"] > MAX_QUESTIONS_PER_SESSION:
+        raise HTTPException(429, f"This session reached its {MAX_QUESTIONS_PER_SESSION}-question limit.")
+
+    def gen():
+        t0 = time.time()
+        for ev in agent.run_agent_stream(q, s, history=s["history"][-6:]):
+            if ev["type"] == "done":
+                s["history"] += [{"role": "user", "content": q}, {"role": "assistant", "content": ev["answer"]}]
+                ev = {**ev, "seconds": round(time.time() - t0, 1)}
+            yield ev
+    return _sse_response(gen())
+
+
+@app.get("/api/sessions/{sid}/source")
+def source(sid: str, file: str, start: int = 1, end: int = 0, context: int = 12):
+    s = _session(sid)
+    root = os.path.realpath(s["repo_path"])
+    full = os.path.realpath(os.path.join(root, file))
+    if not full.startswith(root + os.sep) or not os.path.isfile(full):
+        raise HTTPException(404, "File not found in this repo.")
+    with open(full, "r", errors="replace") as f:
+        lines = f.read().split("\n")
+    end = end or start
+    lo, hi = max(1, start - context), min(len(lines), end + context)
+    return {"file": file, "start": start, "end": end, "first_line": lo, "total_lines": len(lines),
+            "code": "\n".join(lines[lo - 1:hi])}
+
+
+@app.get("/api/sessions/{sid}/graph")
+def graph(sid: str, name: str, depth: int = 1):
+    s = _session(sid)
+    g = query.graph_around(name, s["call_graph_file"], s["index_file"], depth=max(1, min(depth, 2)))
+    if not g["nodes"]:
+        raise HTTPException(404, f"No function named '{name}' in the index.")
+    return g
+
+
+# ---------- original endpoints (kept for compatibility) ----------
+@app.post("/index")
+def index_legacy(req: IndexRequest, request: Request):
+    _check_rate_limit(request)
+    last = None
+    for ev in _index_events(_normalize_url(req.github_url)):
+        last = ev
+    if last["type"] == "error":
+        raise HTTPException(400, last["message"])
+    s = last["session"]
+    return {"session_id": s["id"], "num_chunks": s["num_chunks"], "repo": s["url"]}
+
+
+@app.post("/ask")
+def ask_legacy(req: AskRequest, request: Request):
+    _check_rate_limit(request)
+    s = _session(req.session_id)
     try:
-        clone_repo(url, repo_path)
-    except Exception as e:
-        shutil.rmtree(os.path.dirname(repo_path), ignore_errors=True)
-        raise HTTPException(400, f"Could not clone repo: {e}")
-
-    try:
-        num_chunks = indexer.index_repo(repo_path, index_file=index_file, call_graph_file=call_graph_file)
-    except Exception as e:
-        shutil.rmtree(os.path.dirname(repo_path), ignore_errors=True)
-        raise HTTPException(500, f"Indexing failed: {e}")
-
-    if not num_chunks:
-        shutil.rmtree(os.path.dirname(repo_path), ignore_errors=True)
-        raise HTTPException(400, "No Python files found to index in this repo.")
-
-    SESSIONS[session_id] = {
-        "repo_path": repo_path,
-        "index_file": index_file,
-        "call_graph_file": call_graph_file,
-        "num_chunks": num_chunks,
-        "created_at": time.time(),
-        "repo_url": url,
-    }
-
-    return IndexResponse(session_id=session_id, num_chunks=num_chunks, repo=url)
+        answer, calls = agent.run_agent(req.question, s)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    return {"answer": answer, "tool_calls": calls}
 
 
-@app.post("/ask", response_model=AskResponse)
-def ask_endpoint(req: AskRequest, request: Request):
-    _check_rate_limit(request.client.host)
-
-    session = SESSIONS.get(req.session_id)
-    if not session:
-        raise HTTPException(404, "Unknown session_id. Call /index first.")
-
-    session["question_count"] = session.get("question_count", 0) + 1
-    if session["question_count"] > MAX_QUESTIONS_PER_SESSION:
-        raise HTTPException(429, f"This session hit its {MAX_QUESTIONS_PER_SESSION}-question limit. Re-index to start a new session.")
-
-    answer, tool_calls = run_agent(req.question, session)
-    return AskResponse(answer=answer, tool_calls=tool_calls)
+@app.delete("/session/{sid}")
+def delete_session(sid: str):
+    s = SESSIONS.pop(sid, None)
+    if s:
+        shutil.rmtree(os.path.dirname(s["repo_path"]), ignore_errors=True)
+    return {"deleted": bool(s)}
 
 
-@app.delete("/session/{session_id}")
-def delete_session(session_id: str):
-    session = SESSIONS.pop(session_id, None)
-    if session:
-        shutil.rmtree(os.path.dirname(session["repo_path"]), ignore_errors=True)
-    return {"deleted": bool(session)}
+# ---------- preload + static ----------
+def preload():
+    url = os.environ.get("PRELOAD_REPO_URL")
+    if not url:
+        return
+    def work():
+        for ev in _index_events(_normalize_url(url), session_id=PRELOAD_ID):
+            if ev["type"] == "error":
+                PRELOAD_ERROR["message"] = ev["message"]
+                print("preload failed:", ev["message"], flush=True)
+    threading.Thread(target=work, daemon=True).start()
+
+
+@app.get("/")
+def home():
+    return FileResponse(os.path.join(STATIC, "index.html"))
+
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")

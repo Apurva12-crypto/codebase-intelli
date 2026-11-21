@@ -1,13 +1,10 @@
 """
-query.py
-Hybrid retrieval over the indexed repo:
-  1. semantic_search(query)  -> TF-IDF cosine similarity over chunk text
-  2. find_callers(name)      -> structural lookup: who calls this function/class
-  3. find_callees(name)      -> structural lookup: what does this function call
-  4. get_chunk_by_name(name) -> exact lookup of a chunk's full source
-  5. grep_repo(pattern)      -> raw text search fallback (regex over files)
-
-These are the "tools" the agent in main.py will call.
+query.py: hybrid retrieval over an indexed repo.
+  semantic_search  TF-IDF cosine + name-match boost (identifier-aware), tests down-ranked
+  get_chunk_by_name / find_callers / find_callees  tolerant name resolution
+  grep_repo        regex fallback, repo-relative paths
+  graph_around     neighbourhood of the call graph, for the UI
+Index files are cached in memory (reloaded only if the file changes).
 """
 
 import os
@@ -15,122 +12,184 @@ import re
 import json
 import pickle
 from sklearn.metrics.pairwise import cosine_similarity
+from text_utils import expand, split_identifier
 
 INDEX_FILE = "index.pkl"
 CALL_GRAPH_FILE = "call_graph.json"
+_cache = {}
+from indexer import COMMON_NAMES as COMMON
 
-_index_cache = None
-_call_graph_cache = None
+
+def _cached(path, loader):
+    mtime = os.path.getmtime(path)
+    hit = _cache.get(path)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    with open(path, "rb" if path.endswith(".pkl") else "r") as f:
+        obj = loader(f)
+    _cache[path] = (mtime, obj)
+    return obj
 
 
 def _load_index(index_file=None):
-    """If index_file is given, load fresh from that path (no caching --
-    used by the API server where different sessions have different indexes).
-    Otherwise fall back to the cached default INDEX_FILE (used by the CLI)."""
-    if index_file is not None:
-        with open(index_file, "rb") as f:
-            return pickle.load(f)
-    global _index_cache
-    if _index_cache is None:
-        with open(INDEX_FILE, "rb") as f:
-            _index_cache = pickle.load(f)
-    return _index_cache
+    return _cached(index_file or INDEX_FILE, pickle.load)
 
 
 def _load_call_graph(call_graph_file=None):
-    if call_graph_file is not None:
-        with open(call_graph_file) as f:
-            return json.load(f)
-    global _call_graph_cache
-    if _call_graph_cache is None:
-        with open(CALL_GRAPH_FILE) as f:
-            _call_graph_cache = json.load(f)
-    return _call_graph_cache
+    return _cached(call_graph_file or CALL_GRAPH_FILE, json.load)
 
 
-def semantic_search(query, top_k=5, index_file=None):
-    """Vector (TF-IDF) search over all chunks. Returns list of chunk summaries."""
+def _is_test(path):
+    p = path.lower()
+    return "/tests/" in p or p.startswith("tests/") or "/test_" in p or p.startswith("test_") or p.endswith("_test.py") or "conftest" in p
+
+
+def semantic_search(query, top_k=5, index_file=None, include_source=True, max_source_chars=1800):
     idx = _load_index(index_file)
-    vectorizer = idx["vectorizer"]
-    matrix = idx["matrix"]
     chunks = idx["chunks"]
+    top_k = max(1, min(int(top_k or 5), 15))
 
-    query_vec = vectorizer.transform([query])
-    sims = cosine_similarity(query_vec, matrix)[0]
-    top_indices = sims.argsort()[::-1][:top_k]
+    qvec = idx["vectorizer"].transform([expand(query)])
+    sims = cosine_similarity(qvec, idx["matrix"])[0].copy()
+
+    q_words = set(re.findall(r"[a-z0-9]+", expand(query).lower())) - {"the", "a", "an", "of", "to", "in", "is", "how", "does", "do", "what"}
+    for i, c in enumerate(chunks):
+        if sims[i] <= 0:
+            continue
+        name_words = set(split_identifier(c["name"].replace(".", "_")))
+        overlap = len(q_words & name_words)
+        sims[i] += min(0.06 * overlap, 0.24)          # boost when the NAME matches the question
+        if _is_test(c["file"]):
+            sims[i] *= 0.5                            # tests rarely answer "how does X work"
+        if c["type"] == "class" and len(c["source"]) > 6000:
+            sims[i] *= 0.8                            # giant classes match everything
 
     results = []
-    for i in top_indices:
+    for i in sims.argsort()[::-1][:top_k]:
         if sims[i] <= 0:
             continue
         c = chunks[i]
-        results.append({
-            "name": c["name"],
-            "file": c["file"],
-            "type": c["type"],
-            "start_line": c["start_line"],
-            "end_line": c["end_line"],
-            "source": c["source"],
-            "score": float(sims[i]),
-        })
+        r = {k: c[k] for k in ("name", "file", "type", "start_line", "end_line")}
+        r["score"] = round(float(sims[i]), 4)
+        if include_source:
+            r["source"] = c["source"][:max_source_chars]
+            r["truncated"] = len(c["source"]) > max_source_chars
+        results.append(r)
     return results
 
 
 def get_chunk_by_name(name, index_file=None):
-    """Exact lookup: return full chunk (source, file, lines) for a given function/class name."""
     idx = _load_index(index_file)
-    matches = [c for c in idx["chunks"] if c["name"] == name or c["name"].endswith("." + name)]
-    return matches
+    exact = [c for c in idx["chunks"] if c["name"] == name]
+    if exact:
+        return exact
+    suffix = [c for c in idx["chunks"] if c["name"].endswith("." + name)]
+    if suffix:
+        return suffix
+    lower = name.lower()
+    return [c for c in idx["chunks"] if c["name"].lower() == lower or c["name"].lower().endswith("." + lower)]
+
+
+def _resolve_graph_key(name, table):
+    """Accept 'dispatch_request' for 'Flask.dispatch_request' and vice versa."""
+    if name in table:
+        return [name]
+    short = name.split(".")[-1]
+    return [k for k in table if k == short or k.endswith("." + short)]
 
 
 def find_callers(name, call_graph_file=None):
-    """Who calls this function/class? Returns list of caller names."""
-    cg = _load_call_graph(call_graph_file)
-    return cg["called_by"].get(name, [])
+    table = _load_call_graph(call_graph_file)["called_by"]
+    out = []
+    for k in _resolve_graph_key(name, table):
+        for caller in table[k]:
+            if caller not in out:
+                out.append(caller)
+    return out
 
 
 def find_callees(name, call_graph_file=None):
-    """What does this function call? Returns list of callee names (raw, unresolved short names)."""
-    cg = _load_call_graph(call_graph_file)
-    return cg["calls"].get(name, [])
+    table = _load_call_graph(call_graph_file)["calls"]
+    out = []
+    for k in _resolve_graph_key(name, table):
+        for callee in table[k]:
+            if callee not in out:
+                out.append(callee)
+    return out
 
 
 def grep_repo(pattern, repo_path, max_results=20):
-    """Raw regex search across all files in the repo. Fallback for anything
-    the structured index doesn't capture (imports, comments, config files, etc)."""
-    results = []
     try:
         regex = re.compile(pattern)
     except re.error as e:
         return [{"error": f"invalid regex: {e}"}]
-
+    skip = {".git", "venv", "env", "__pycache__", "node_modules", ".venv", "chroma_db"}
+    results = []
     for root, dirs, files in os.walk(repo_path):
-        dirs[:] = [d for d in dirs if d not in
-                   {".git", "venv", "env", "__pycache__", "node_modules", ".venv", "chroma_db"}
-                   and not d.startswith(".")]
-        for fname in files:
-            if len(results) >= max_results:
-                return results
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+        for fname in sorted(files):
             fpath = os.path.join(root, fname)
             try:
+                if os.path.getsize(fpath) > 1_000_000:
+                    continue
                 with open(fpath, "r", errors="ignore") as f:
                     for lineno, line in enumerate(f, start=1):
                         if regex.search(line):
-                            results.append({
-                                "file": fpath,
-                                "line": lineno,
-                                "text": line.strip()[:200],
-                            })
+                            results.append({"file": os.path.relpath(fpath, repo_path).replace(os.sep, "/"),
+                                            "line": lineno, "text": line.strip()[:200]})
                             if len(results) >= max_results:
-                                break
+                                return results
             except Exception:
                 continue
     return results
 
 
+def graph_around(name, call_graph_file, index_file, depth=1, max_nodes=40):
+    """Nodes/edges within `depth` hops of `name` (callers and callees), for the UI."""
+    cg = _load_call_graph(call_graph_file)
+    chunks = _load_index(index_file)["chunks"]
+    by_name = {c["name"]: c for c in chunks}
+    short_to_full = {}
+    for c in chunks:
+        short_to_full.setdefault(c["name"].split(".")[-1], []).append(c["name"])
+
+    def callees(n):
+        out = []
+        for s in cg["calls"].get(n, []):
+            t = short_to_full.get(s, []) if s not in COMMON else []
+            if 0 < len(t) <= 5:
+                out.extend(x for x in t if x != n)
+        return out
+
+    seeds = [name] if name in by_name else [c["name"] for c in get_chunk_by_name(name, index_file)][:1]
+    if not seeds:
+        return {"nodes": [], "edges": [], "center": None}
+    center = seeds[0]
+    nodes, edges, frontier = {center: 0}, set(), [center]
+    for d in range(1, depth + 1):
+        nxt = []
+        for n in frontier:
+            for t in callees(n):
+                edges.add((n, t))
+                if t not in nodes and len(nodes) < max_nodes:
+                    nodes[t] = d; nxt.append(t)
+            for s in cg["called_by"].get(n, []):
+                edges.add((s, n))
+                if s not in nodes and len(nodes) < max_nodes:
+                    nodes[s] = d; nxt.append(s)
+        frontier = nxt
+    edges = [(a, b) for a, b in edges if a in nodes and b in nodes]
+    return {
+        "center": center,
+        "nodes": [{"id": n, "dist": d, "file": by_name[n]["file"] if n in by_name else None,
+                   "start": by_name[n]["start_line"] if n in by_name else None,
+                   "end": by_name[n]["end_line"] if n in by_name else None} for n, d in nodes.items()],
+        "edges": [{"source": a, "target": b} for a, b in edges],
+    }
+
+
 if __name__ == "__main__":
     import sys
-    q = sys.argv[1] if len(sys.argv) > 1 else "how does session send a request"
-    print(f"Semantic search for: {q}\n")
-    for r in semantic_search(q, top_k=5):
-        print(f"- [{r['score']:.3f}] {r['type']} {r['name']} ({r['file']}:{r['start_line']})")
+    q = sys.argv[1] if len(sys.argv) > 1 else "how does a request get dispatched"
+    for r in semantic_search(q, top_k=6, include_source=False):
+        print(f"[{r['score']:.3f}] {r['type']:8} {r['name']}  {r['file']}:{r['start_line']}")

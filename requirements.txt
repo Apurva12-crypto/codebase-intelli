@@ -1,8 +1,8 @@
-anthropic
-fastapi
-uvicorn[standard]
-pydantic
-scikit-learn
-tree-sitter
-tree-sitter-python
-python-dotenv
+anthropic>=0.40
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2
+scikit-learn>=1.4
+tree-sitter>=0.23
+tree-sitter-python>=0.23
+python-dotenv>=1.0
