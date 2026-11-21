@@ -1,0 +1,19 @@
+# Render Blueprint: free web service. One-click: https://render.com/deploy?repo=https://github.com/Apurva12-crypto/codebase-intelli
+services:
+  - type: web
+    name: codebase-intelli
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: TRUST_PROXY
+        value: "1"
+      - key: ALLOW_SERVER_KEY
+        value: "0"
+      - key: PRELOAD_REPO_URL
+        value: https://github.com/pallets/flask
+      - key: MAX_REPOS
+        value: "3"
+      - key: MAX_REPO_MB
+        value: "40"

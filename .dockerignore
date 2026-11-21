@@ -1,0 +1,11 @@
+.git
+.env
+venv
+__pycache__
+*.pyc
+*.pkl
+call_graph.json
+tests
+docs
+.github
+node_modules

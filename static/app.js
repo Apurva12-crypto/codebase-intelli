@@ -4,15 +4,20 @@ const $ = (s, r = document) => r.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-const state = { sid: null, sessions: [], running: false, graphDepth: 1, graphName: null, cy: null, threads: {} };
+const store = { get: (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } }, set: (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch {} } };
+const getKey = () => store.get("ci_key");
+const mySessionIds = () => { try { return JSON.parse(store.get("ci_sessions") || "[]"); } catch { return []; } };
+const rememberSession = (id) => store.set("ci_sessions", JSON.stringify([id, ...mySessionIds().filter((x) => x !== id)].slice(0, 12)));
+const state = { serverKey: false, demo: null, sid: null, sessions: [], running: false, graphDepth: 1, graphName: null, cy: null, threads: {} };
 
 /* ---------- SSE over fetch (POST) ---------- */
 async function sse(url, body, onEvent) {
-  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const headers = { "Content-Type": "application/json" }; if (getKey()) headers["X-Anthropic-Key"] = getKey();
+  const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try { msg = (await res.json()).detail || msg; } catch {}
-    throw new Error(msg);
+    const err = new Error(msg); err.status = res.status; throw err;
   }
   const reader = res.body.getReader(), dec = new TextDecoder();
   let buf = "";
@@ -159,9 +164,16 @@ const SUGGESTIONS = [
   "What happens when a view raises an exception?",
   "Which functions would be risky to change because so much depends on them?",
 ];
+const GENERIC = [
+  "Give me a high-level tour: the main modules and how they fit together.",
+  "What are the main entry points, and how does a typical call flow through the code?",
+  "How are errors handled and surfaced to the caller?",
+  "Which functions would be risky to change because so much depends on them?",
+];
 function renderSuggestions() {
   const box = $("#suggest"); box.innerHTML = "";
-  SUGGESTIONS.forEach((q) => { const b = el("button", "sug", `<i>→</i><span>${esc(q)}</span>`); b.type = "button"; b.onclick = () => ask(q); box.append(b); });
+  const cur = state.sessions.find((x) => x.id === state.sid);
+  (cur && cur.repo !== "pallets/flask" ? GENERIC : SUGGESTIONS).forEach((q) => { const b = el("button", "sug", `<i>→</i><span>${esc(q)}</span>`); b.type = "button"; b.onclick = () => ask(q); box.append(b); });
 }
 
 /* ---------- sessions ---------- */
@@ -179,21 +191,20 @@ async function selectSession(id) {
   $("#codeEmpty").hidden = false; $("#codeWrap").hidden = true;
   renderRepos(); try { await loadOverview(); } catch {}
 }
-async function refreshSessions() { state.sessions = await getJSON("/api/sessions"); renderRepos(); }
+async function refreshSessions() { const ids = mySessionIds(); state.sessions = ids.length ? await getJSON("/api/sessions?ids=" + ids.join(",")) : []; renderRepos(); }
+async function openRepo(url) {   // index (or reuse) a repo and switch to a private session on it
+  let ready = null, error = null;
+  await sse("/api/index/stream", { github_url: url }, (ev) => { if (ev.type === "stage") $("#progressText").textContent = ev.message + "…"; if (ev.type === "error") error = ev.message; if (ev.type === "ready") ready = ev.session; });
+  if (error) throw new Error(error);
+  rememberSession(ready.id); await refreshSessions(); await selectSession(ready.id); return ready;
+}
 
 $("#indexForm").addEventListener("submit", async (e) => {
   e.preventDefault(); const v = $("#repoInput").value.trim(); if (!v) return;
   const btn = $("#indexBtn"); btn.disabled = true; $("#indexError").hidden = true; $("#progress").hidden = false; $("#progressText").textContent = "Starting…";
-  let ready = null;
-  try {
-    await sse("/api/index/stream", { github_url: v }, (ev) => {
-      if (ev.type === "stage") $("#progressText").textContent = ev.message + "…";
-      if (ev.type === "error") { $("#indexError").textContent = ev.message; $("#indexError").hidden = false; }
-      if (ev.type === "ready") ready = ev.session;
-    });
-  } catch (err) { $("#indexError").textContent = err.message; $("#indexError").hidden = false; }
+  try { await openRepo(v); $("#repoInput").value = ""; renderSuggestions(); }
+  catch (err) { $("#indexError").textContent = err.message; $("#indexError").hidden = false; }
   btn.disabled = false; $("#progress").hidden = true;
-  if (ready) { $("#repoInput").value = ""; await refreshSessions(); selectSession(ready.id); renderSuggestions(); }
 });
 
 /* ---------- chat ---------- */
@@ -218,6 +229,7 @@ function scrollDown() { const t = $("#thread"); t.scrollTop = t.scrollHeight; }
 
 async function ask(question) {
   if (state.running || !state.sid) return; question = question.trim(); if (!question) return;
+  if (!getKey() && !state.serverKey) { state.pending = question; openKey("Add your Anthropic API key to ask questions."); return; }
   state.running = true; $("#sendBtn").disabled = true; $("#empty").hidden = true;
   const thread = threadFor(state.sid);
   thread.append(el("div", "msg user", `<div class="bubble">${esc(question)}</div>`));
@@ -268,7 +280,10 @@ async function ask(question) {
       else if (ev.type === "error") { finished = true; m.trace.classList.add("finished"); m.ans.classList.remove("cursor"); m.ans.innerHTML = `<div class="err-msg">${esc(ev.message)}</div>`; }
     });
     if (!finished) { m.trace.classList.add("finished"); m.ans.classList.remove("cursor"); if (!m.ans.textContent.trim()) m.ans.innerHTML = `<div class="err-msg">The connection ended before an answer arrived.</div>`; }
-  } catch (err) { m.trace.classList.add("finished"); m.ans.innerHTML = `<div class="err-msg">${esc(err.message)}</div>`; }
+  } catch (err) {
+    m.trace.classList.add("finished"); m.ans.innerHTML = `<div class="err-msg">${esc(err.message)}</div>`;
+    if (err.status === 401) { state.pending = question; m.wrap.remove(); openKey(err.message); }
+  }
   state.running = false; $("#sendBtn").disabled = false; $("#question").focus(); refreshSessions().catch(() => {});
 }
 
@@ -278,15 +293,35 @@ q.addEventListener("input", autosize);
 q.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composeForm").requestSubmit(); } });
 $("#composeForm").addEventListener("submit", (e) => { e.preventDefault(); const v = q.value; q.value = ""; autosize(); ask(v); });
 
+/* ---------- API key dialog ---------- */
+function paintKey() { const k = getKey(); $("#keyBtn").classList.toggle("set", !!k); $("#keyBtnText").textContent = k ? "Key set" : (state.serverKey ? "Using demo key" : "Add API key"); }
+function openKey(msg) { $("#keyModal").hidden = false; $("#keyInput").value = ""; $("#keyError").hidden = !msg; if (msg) $("#keyError").textContent = msg; setTimeout(() => $("#keyInput").focus(), 30); }
+$("#keyBtn").onclick = () => openKey();
+$("#keyCancel").onclick = () => ($("#keyModal").hidden = true);
+$("#keyClear").onclick = () => { store.set("ci_key", ""); paintKey(); $("#keyModal").hidden = true; };
+$("#keyModal").addEventListener("click", (e) => { if (e.target.id === "keyModal") $("#keyModal").hidden = true; });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("#keyModal").hidden = true; });
+$("#keyForm").addEventListener("submit", (e) => {
+  e.preventDefault(); const v = $("#keyInput").value.trim();
+  if (!/^sk-ant-[\w-]{20,}$/.test(v)) { $("#keyError").textContent = "That doesn't look like an Anthropic key (it starts with sk-ant-)."; $("#keyError").hidden = false; return; }
+  store.set("ci_key", v); paintKey(); $("#keyModal").hidden = true; if (state.pending) { const q = state.pending; state.pending = null; ask(q); }
+});
+
 /* ---------- boot ---------- */
 (async function boot() {
-  renderSuggestions();
-  let cfg = await getJSON("/api/config").catch(() => ({}));
+  const cfg = await getJSON("/api/config").catch(() => ({}));
+  state.serverKey = !!cfg.server_key; state.demo = cfg.demo || null; paintKey();
   $("#modelPill").textContent = cfg.model || "";
-  if (cfg.has_key === false) { $("#indexError").textContent = "Server has no ANTHROPIC_API_KEY. Add it to .env and restart."; $("#indexError").hidden = false; }
-  if (cfg.preloading) { $("#loadingNote").hidden = false; for (let i = 0; i < 120 && cfg.preloading; i++) { await new Promise((r) => setTimeout(r, 1000)); cfg = await getJSON("/api/config").catch(() => cfg); } $("#loadingNote").hidden = true; if (cfg.preload_error) { $("#indexError").textContent = "Demo repo failed to load: " + cfg.preload_error; $("#indexError").hidden = false; } }
-  await refreshSessions();
-  const first = (cfg.preload && cfg.preload.id) || (state.sessions[0] && state.sessions[0].id);
-  if (first) selectSession(first);
+  await refreshSessions().catch(() => {});
+  if (state.sessions.length) { await selectSession(state.sessions[0].id); renderSuggestions(); return; }
+  renderSuggestions();
+  if (state.demo) {
+    $("#loadingNote").hidden = false; $("#loadingNote").textContent = `Indexing the demo repository (${state.demo.repo})…`;
+    let d = state.demo;
+    for (let i = 0; i < 150 && !d.ready && !d.error; i++) { await new Promise((r) => setTimeout(r, 1500)); d = (await getJSON("/api/config").catch(() => ({}))).demo || d; }
+    $("#loadingNote").hidden = true;
+    if (d.ready) { try { await openRepo(d.url); renderSuggestions(); } catch (e) { $("#indexError").textContent = e.message; $("#indexError").hidden = false; } }
+    else if (d.error) { $("#indexError").textContent = "Demo repo failed to load: " + d.error; $("#indexError").hidden = false; }
+  }
 })();
 })();

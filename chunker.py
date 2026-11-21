@@ -18,6 +18,15 @@ IGNORE_DIRS = {".git", "venv", "env", "__pycache__", "node_modules", ".venv",
                "chroma_db", ".idea", ".pytest_cache", "site-packages", "build", "dist", ".tox"}
 MAX_FILE_BYTES = 400_000   # skip generated / vendored monsters
 MAX_FILES = 4000
+MAX_CHUNKS = 25000
+
+
+def _inside(root, path):
+    """True only for a regular file that really lives under root (no symlink escapes)."""
+    try:
+        return (not os.path.islink(path)) and os.path.realpath(path).startswith(os.path.realpath(root) + os.sep)
+    except OSError:
+        return False
 
 
 def find_python_files(repo_path):
@@ -28,7 +37,7 @@ def find_python_files(repo_path):
             if f.endswith(".py"):
                 p = os.path.join(root, f)
                 try:
-                    if os.path.getsize(p) <= MAX_FILE_BYTES:
+                    if _inside(repo_path, p) and os.path.getsize(p) <= MAX_FILE_BYTES:
                         py_files.append(p)
                 except OSError:
                     pass
@@ -112,6 +121,8 @@ def chunk_repo(repo_path):
             all_chunks.extend(chunk_file(fp, os.path.relpath(fp, repo_path).replace(os.sep, "/")))
         except Exception as e:  # keep going on unparsable files
             print(f"  [skip] {fp}: {e}")
+        if len(all_chunks) >= MAX_CHUNKS:
+            break
     return all_chunks
 
 

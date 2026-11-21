@@ -118,23 +118,35 @@ def find_callees(name, call_graph_file=None):
     return out
 
 
-def grep_repo(pattern, repo_path, max_results=20):
+_NESTED_QUANT = re.compile(r"(\([^)]*[+*][^)]*\)|\[[^\]]*\])[+*{]")
+
+
+def grep_repo(pattern, repo_path, max_results=20, time_budget=3.0):
+    """Regex search over repo files. Never follows symlinks out of the repo; bounded in time and size."""
+    import time
+    if len(pattern) > 120 or _NESTED_QUANT.search(pattern):
+        return [{"error": "pattern too long or too complex; use a simpler regex"}]
     try:
         regex = re.compile(pattern)
     except re.error as e:
         return [{"error": f"invalid regex: {e}"}]
+    root = os.path.realpath(repo_path)
     skip = {".git", "venv", "env", "__pycache__", "node_modules", ".venv", "chroma_db"}
-    results = []
-    for root, dirs, files in os.walk(repo_path):
-        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+    results, deadline = [], time.time() + time_budget
+    for cur, dirs, files in os.walk(repo_path):
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".") and not os.path.islink(os.path.join(cur, d))]
         for fname in sorted(files):
-            fpath = os.path.join(root, fname)
+            if time.time() > deadline:
+                return results
+            fpath = os.path.join(cur, fname)
             try:
+                if os.path.islink(fpath) or not os.path.realpath(fpath).startswith(root + os.sep):
+                    continue
                 if os.path.getsize(fpath) > 1_000_000:
                     continue
                 with open(fpath, "r", errors="ignore") as f:
                     for lineno, line in enumerate(f, start=1):
-                        if regex.search(line):
+                        if regex.search(line[:2000]):
                             results.append({"file": os.path.relpath(fpath, repo_path).replace(os.sep, "/"),
                                             "line": lineno, "text": line.strip()[:200]})
                             if len(results) >= max_results:

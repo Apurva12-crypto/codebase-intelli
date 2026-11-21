@@ -19,6 +19,7 @@
     <div class="top-right">
       <span class="pill" id="repoPill" hidden><i class="dot"></i><span id="repoPillText"></span></span>
       <span class="pill muted" id="modelPill"></span>
+      <button class="btn keybtn" id="keyBtn" type="button"><i class="kdot"></i><span id="keyBtnText">Add API key</span></button>
       <button class="btn ghost only-narrow" id="panelToggle" title="Show code and graph">Code &amp; graph</button>
     </div>
   </header>
@@ -109,6 +110,23 @@
       <div class="legend"><span><i class="lg c"></i>selected</span><span><i class="lg n"></i>related</span><span class="lg-note">click a node to read it · double-click to re-center</span></div>
     </div>
   </aside>
+</div>
+
+<div class="modal" id="keyModal" hidden role="dialog" aria-modal="true" aria-labelledby="keyTitle">
+  <div class="modal-card">
+    <h2 id="keyTitle">Your Anthropic API key</h2>
+    <p>Questions are answered by Claude using <b>your</b> key, so this free instance never pays for your usage.</p>
+    <form id="keyForm">
+      <input class="input" id="keyInput" type="password" placeholder="sk-ant-…" autocomplete="off" spellcheck="false">
+      <div class="error" id="keyError" hidden></div>
+      <div class="row end"><button class="btn ghost" id="keyClear" type="button">Remove key</button><button class="btn" id="keyCancel" type="button">Cancel</button><button class="btn primary" type="submit">Save key</button></div>
+    </form>
+    <ul class="fine">
+      <li>Stored only in this browser (localStorage), sent with each question over HTTPS, never stored or logged by the server.</li>
+      <li>Prefer zero trust? Run it yourself in one command: see the README. The code is open.</li>
+      <li>Get a key at console.anthropic.com. Set a spend limit there.</li>
+    </ul>
+  </div>
 </div>
 
 <script src="/static/vendor/marked.min.js"></script>
