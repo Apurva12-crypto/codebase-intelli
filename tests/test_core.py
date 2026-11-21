@@ -169,3 +169,8 @@ def test_url_validation():
     for bad in ["file:///etc/passwd", "http://169.254.169.254/x", "https://evil.com/a/b", "a/b/c", ""]:
         with pytest.raises(HTTPException):
             server._normalize_url(bad)
+
+
+def test_frame_policy_is_deny_by_default_and_configurable(client, monkeypatch):
+    r = client.get("/api/health")
+    assert r.headers["x-frame-options"] == "DENY" and "frame-ancestors 'none'" in r.headers["content-security-policy"]

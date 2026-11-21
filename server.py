@@ -64,10 +64,11 @@ ALLOW_SERVER_KEY = os.environ.get("ALLOW_SERVER_KEY", "0") == "1"
 SERVER_KEY_DAILY_LIMIT = _int("SERVER_KEY_DAILY_LIMIT", 10)
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"   # set to 1 behind Render / HF / nginx
 PRELOAD_URL = os.environ.get("PRELOAD_REPO_URL", "").strip()
+FRAME_ANCESTORS = os.environ.get("FRAME_ANCESTORS", "").strip()   # e.g. "https://huggingface.co https://*.hf.space"
 CORS_ORIGINS = [o.strip() for o in os.environ.get("CORS_ORIGINS", "").split(",") if o.strip()]
 
 WORKDIR = os.path.join(tempfile.gettempdir(), "codebase_intelli_sessions")
-os.makedirs(WORKDIR, exist_ok=True)
+os.makedirs(WORKDIR, mode=0o700, exist_ok=True)
 GITHUB_RE = re.compile(r"^(?:https?://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 KEY_RE = re.compile(r"^sk-ant-[\w-]{20,300}$")
 
@@ -93,7 +94,7 @@ if CORS_ORIGINS:
                        allow_headers=["Content-Type", "X-Anthropic-Key"])
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-       "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+       f"connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors {FRAME_ANCESTORS or chr(39) + 'none' + chr(39)}; form-action 'self'")
 
 
 @app.middleware("http")
@@ -102,7 +103,8 @@ async def security_headers(request: Request, call_next):
     resp.headers["Content-Security-Policy"] = CSP
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["X-Frame-Options"] = "DENY"
+    if not FRAME_ANCESTORS:
+        resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     if request.url.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
@@ -254,7 +256,7 @@ def _index_events(url):
         return
     base = os.path.join(WORKDIR, uuid.uuid4().hex)
     repo_path, index_file, cg_file = os.path.join(base, "repo"), os.path.join(base, "index.pkl"), os.path.join(base, "call_graph.json")
-    os.makedirs(base, exist_ok=True)
+    os.makedirs(base, mode=0o700, exist_ok=True)
     try:
         yield {"type": "stage", "stage": "clone", "message": f"Cloning {url.split('github.com/')[1]}"}
         _clone(url, repo_path)

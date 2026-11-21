@@ -32,6 +32,8 @@ def _cached(path, loader):
 
 
 def _load_index(index_file=None):
+    # index.pkl is written only by indexer.py into a private (0700) directory and holds plain strings,
+    # a vectorizer and a sparse matrix. Never load an index file you did not generate yourself.
     return _cached(index_file or INDEX_FILE, pickle.load)
 
 
@@ -156,7 +158,7 @@ def grep_repo(pattern, repo_path, max_results=20, time_budget=3.0):
     return results
 
 
-def graph_around(name, call_graph_file, index_file, depth=1, max_nodes=40):
+def graph_around(name, call_graph_file, index_file, depth=1, max_nodes=28):
     """Nodes/edges within `depth` hops of `name` (callers and callees), for the UI."""
     cg = _load_call_graph(call_graph_file)
     chunks = _load_index(index_file)["chunks"]
